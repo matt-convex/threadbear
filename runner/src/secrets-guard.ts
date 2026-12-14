@@ -131,12 +131,26 @@ export function protectedRunnerPaths(home: string): { secrets: string[]; tools: 
 // backslash before a character dropped (not on Windows, where it's the
 // separator), a line it continues onto joined. Enough to find the paths a
 // command names; nothing is run.
-function shellWords(command: string): string[] {
-  const out: string[] = [];
+const GROUP = '\0group';
+
+// Split into the simple commands a shell runs one after another (at `;`,
+// `&`, `|`, a bracket, a backtick or a new line), each as its words.
+function shellCommands(command: string): string[][] {
+  const out: string[][] = [[]];
   let word = '';
   let has = false;
   let quote = '';
   const text = path.sep === '/' ? command.replace(/\\\r?\n/g, '') : command;
+  // The word after `>`, `>>`, `>&`...: where output goes, not something
+  // the command runs (a log the doorbell writes as it goes). One after `<`
+  // is kept: `sh < fetch.sh` runs it (Codex's third review).
+  let redirect = false;
+  const end = () => {
+    if ((has || word) && !redirect) out[out.length - 1].push(word);
+    if (has || word) redirect = false;
+    word = '';
+    has = false;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (quote) {
@@ -149,16 +163,201 @@ function shellWords(command: string): string[] {
     } else if (c === '\\' && path.sep === '/' && i + 1 < text.length) {
       word += text[++i];
       has = true;
-    } else if (/[\s;&|()<>`]/.test(c)) {
-      if (has || word) out.push(word);
-      word = '';
-      has = false;
+    } else if (/[;&|()`\n]/.test(c)) {
+      end();
+      if (out[out.length - 1].length) out.push([]);
+      // A bracket's group: where a `cd` in it stops counting.
+      if (c === '(' || c === ')') out.splice(out.length - 1, 0, [GROUP + c]);
+    } else if (c === '<' || c === '>') {
+      // A file descriptor's number in front (`2>`) goes with it.
+      if (/^\d+$/.test(word)) word = '';
+      end();
+      while (i + 1 < text.length && /[<>&|]/.test(text[i + 1])) i++;
+      redirect = c === '>';
+    } else if (/\s/.test(c)) {
+      end();
     } else {
       word += c;
     }
   }
-  if (has || word) out.push(word);
+  end();
+  return out.filter((c) => c.length);
+}
+
+// What runs another program as its first word: dropped, with its own
+// options, to find the program (`env -i FOO=1 python3 x.py`, `nice -n 5 x`).
+// The options that take a value, after each.
+const WRAPPERS: Record<string, string[]> = {
+  env: ['-u', '--unset', '-C', '--chdir'],
+  exec: ['-a'],
+  command: [],
+  builtin: [],
+  nohup: [],
+  time: [],
+  nice: ['-n', '--adjustment'],
+  timeout: ['-s', '--signal', '-k', '--kill-after'],
+  caffeinate: ['-t', '-w'],
+  arch: [],
+  stdbuf: ['-i', '-o', '-e'],
+};
+const SHELLS = /^(?:sh|bash|zsh|dash|ksh|mksh|fish)$/;
+// What a shell runs itself, never a program PATH finds (Gemini's third
+// review: `set -e` would otherwise deny a `set` in every PATH folder).
+const BUILTINS = new Set(['.', ':', '[', 'alias', 'bg', 'break', 'builtin', 'cd', 'command', 'continue', 'declare', 'echo', 'eval', 'exec', 'exit', 'export', 'false', 'fg', 'getopts', 'hash', 'jobs', 'kill', 'let', 'local', 'popd', 'printf', 'pushd', 'pwd', 'read', 'readonly', 'return', 'set', 'shift', 'shopt', 'source', 'test', 'trap', 'true', 'type', 'typeset', 'ulimit', 'umask', 'unalias', 'unset', 'wait']);
+
+// Where a path with `..` in it leads as a shell takes it (up from where a
+// link leads, not from where it is), and each link met on the way, the
+// ones before a `..` too (Gemini's third review).
+function physicalWay(base: string, word: string): { end: string; links: string[] } {
+  const links: string[] = [];
+  let at = path.isAbsolute(word) ? path.parse(word).root : base;
+  for (const seg of word.split(/[\\/]/).filter((x) => x && x !== '.')) {
+    if (seg !== '..') {
+      at = path.join(at, seg);
+      continue;
+    }
+    links.push(...linksOnTheWay(at).links);
+    try {
+      // (Not path.join, which would go up from the link's own name.)
+      at = fs.realpathSync.native(`${at}${path.sep}..`);
+    } catch {
+      at = path.dirname(at);
+    }
+  }
+  return { end: at, links: [...new Set([...links, ...linksOnTheWay(at).links])] };
+}
+
+// The simple commands a mail command runs, each with the folder its
+// relative paths are from: the user's home, or where a `cd` (or `pushd`,
+// or `env -C`) before it went. A wrapper's own words are dropped, and a
+// shell's `-c` string is read as commands of its own, three deep.
+// `program`: the program it runs, after any `VAR=value`.
+// `searchPath`: a PATH the command set for it (`PATH=~/x:$PATH cmd`, or an
+// `export PATH=...` before), with `$PATH` left for the runner's own.
+type MailCommandPart = { words: string[]; program?: string; base: string; searchPath?: string };
+function mailCommandParts(command: string, userHome: string, base = userHome, depth = 0, searchPath?: string): MailCommandPart[] {
+  const tilde = (p: string) => (p === '~' || p.startsWith('~/') ? path.join(userHome, p.slice(1)) : p).replace(/^\$(?:HOME\b|\{HOME\})/, userHome);
+  const out: MailCommandPart[] = [];
+  const bases: string[] = [];
+  // A PATH value as the shell expands it: `~` and $HOME in each part, and
+  // $PATH as it was.
+  const pathValue = (v: string, was: string | undefined) => v.split(':').map((d) => (/^\$(?:PATH\b|\{PATH\})$/.test(d) ? (was ?? '$PATH') : tilde(d))).join(':');
+  for (const all of shellCommands(command)) {
+    if (all[0] === `${GROUP}(`) {
+      bases.push(base);
+      continue;
+    }
+    if (all[0] === `${GROUP})`) {
+      base = bases.pop() ?? base;
+      continue;
+    }
+    let words = all;
+    // `{ cd x; ...; }` runs in the same shell: a `cd` in it holds after it
+    // (Codex's third review).
+    if (words[0] === '{') {
+      words = words.slice(1);
+      if (!words.length) continue;
+    }
+    if (words.length === 1 && words[0] === '}') continue;
+    let i = 0;
+    // `env -C` changes folder for its own command only, as does a PATH set
+    // in front of it.
+    let here = base;
+    let herePath = searchPath;
+    // `export PATH=...`: for the rest of the command.
+    if (words[0] === 'export' || words[0] === 'declare' || words[0] === 'typeset') {
+      for (const w of words.slice(1)) if (w.startsWith('PATH=')) searchPath = pathValue(w.slice(5), searchPath);
+      continue;
+    }
+    for (;;) {
+      while (i < words.length && /^[A-Za-z_]\w*=/.test(words[i])) {
+        if (words[i].startsWith('PATH=')) herePath = pathValue(words[i].slice(5), herePath);
+        i++;
+      }
+      // `PATH=... ;` alone sets it for the rest.
+      if (i >= words.length) {
+        searchPath = herePath;
+        break;
+      }
+      const name = path.basename(words[i] ?? '');
+      const takes = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
+      if (!takes || i >= words.length) break;
+      // The wrapper is a program that runs too, found on PATH or named.
+      out.push({ words: [words[i]], program: words[i], base: here, ...(herePath !== undefined ? { searchPath: herePath } : {}) });
+      i++;
+      // `timeout 30 cmd`: its duration is a word of its own.
+      let durations = name === 'timeout' ? 1 : 0;
+      while (i < words.length) {
+        const w = words[i];
+        if (takes.includes(w)) {
+          if ((name === 'env' && (w === '-C' || w === '--chdir')) && words[i + 1]) here = path.resolve(here, tilde(words[i + 1]));
+          i += 2;
+        } else if (w.startsWith('-') && w !== '-') {
+          const chdir = /^(?:--chdir=|-C)(.+)$/.exec(w);
+          if (name === 'env' && chdir) here = path.resolve(here, tilde(chdir[1]));
+          // `env -S 'python3 x.py'` splits its string into the command.
+          if (name === 'env' && (w === '-S' || w === '--split-string') && words[i + 1] !== undefined) {
+            words = [...words.slice(0, i), ...shellCommands(words[i + 1]).flat().filter((x) => !x.startsWith(GROUP)), ...words.slice(i + 2)];
+            continue;
+          }
+          i++;
+        } else if (name === 'env' && /^[A-Za-z_]\w*=/.test(w)) {
+          if (w.startsWith('PATH=')) herePath = pathValue(w.slice(5), herePath);
+          i++;
+        }
+        else if (durations && /^\d/.test(w)) {
+          durations--;
+          i++;
+        } else break;
+      }
+    }
+    if (i >= words.length) continue;
+    const program = words[i];
+    const rest = words.slice(i);
+    if (program === 'cd' || program === 'pushd') {
+      base = path.resolve(base, tilde(rest.find((w, n) => n > 0 && !w.startsWith('-')) ?? '~'));
+      continue;
+    }
+    out.push({ words: rest, program, base: here, ...(herePath !== undefined ? { searchPath: herePath } : {}) });
+    if (program && SHELLS.test(path.basename(program)) && depth < 3) {
+      // The first option with a c in it (`-c`, `-lc`, `-ec`) takes the string.
+      for (let n = 1; n < rest.length; n++) {
+        if (!/^[-+]/.test(rest[n])) break;
+        if (/^-[a-z]*c[a-z]*$/.test(rest[n]) && rest[n + 1] !== undefined) {
+          out.push(...mailCommandParts(rest[n + 1], userHome, here, depth + 1, herePath));
+          break;
+        }
+        // `-o pipefail`, `+O extglob`: an option that takes the next word.
+        if (/^[-+][a-zA-Z]*[oO]$/.test(rest[n])) n++;
+      }
+    }
+  }
   return out;
+}
+
+// Where a shell finds a program named without a folder: the first
+// executable file of that name on PATH, and the folders before it on PATH,
+// where one of that name made later would run instead.
+// A relative folder on it (`PATH=./bin:$PATH`) is from where the command
+// runs (`base`).
+// An empty entry is that folder too, as a shell has it (a PATH of nothing
+// at all has none).
+function onPath(name: string, envPath: string | undefined, base: string): { found?: string; before: string[] } {
+  const before: string[] = [];
+  for (const entry of envPath ? envPath.split(path.delimiter) : []) {
+    const dir = path.resolve(base, entry);
+    const file = path.join(dir, name);
+    try {
+      if (fs.statSync(file).isFile()) {
+        fs.accessSync(file, fs.constants.X_OK);
+        return { found: file, before };
+      }
+    } catch {
+      // Not here.
+    }
+    before.push(dir);
+  }
+  return { before };
 }
 
 // Names that are code whatever they hold.
@@ -196,7 +395,10 @@ function exactlyInside(p: string, dir: string): boolean {
 // 11 Dec 2026).
 function linksOnTheWay(p: string): { links: string[]; end: string } {
   const links: string[] = [];
-  let rest = path.resolve(p).split(path.sep).filter(Boolean);
+  // The parts after the root: on Windows the root is C:\ and the drive
+  // isn't a part (C:\C:\Users when joined back, CI 11 Dec 2026).
+  const parts = (q: string) => q.slice(path.parse(q).root.length).split(path.sep).filter(Boolean);
+  let rest = parts(path.resolve(p));
   let at = path.parse(path.resolve(p)).root;
   for (let hops = 0; rest.length && hops < 400; ) {
     const next = path.join(at, rest[0]);
@@ -214,7 +416,7 @@ function linksOnTheWay(p: string): { links: string[]; end: string } {
     hops++;
     links.push(next);
     const target = path.resolve(at, to);
-    rest = [...target.split(path.sep).filter(Boolean), ...rest.slice(1)];
+    rest = [...parts(target), ...rest.slice(1)];
     at = path.parse(target).root;
   }
   // Links that go round in a circle lead nowhere: the path as written, and
@@ -257,19 +459,25 @@ export type Outside = { trees: string[]; links: string[] };
 // a git checkout, a `bin` folder, or the folder the watcher's threads start
 // in (`mailWatch.folder`, `defaults.cwd`, as written) or one above those,
 // where denying every write would stop ordinary work. Then only the file itself is
-// protected. `unknown`: the commands no script was found in (a `cd` first,
-// a name found on PATH, a nested `sh -c`), which nothing here protects.
-// The runner says both as it starts (main.ts).
+// protected. A command is read through a `cd` first, a wrapper, a
+// shell's `-c` string and a program found on PATH (mailCommandParts,
+// onPath). `unknown`: the commands no script was found in even so, which
+// nothing here protects. The runner says both as it starts (main.ts).
 //
-// This is a guard on paths, not a hash of what runs: what a script loads
-// from elsewhere (installed packages, a virtual environment, PATH) isn't
-// covered, as for a schedule's check (docs/protocol/outside.md).
-export function mailScriptProtection(home: string, userHome: string = os.homedir()): Outside & { shared: string[]; unknown: string[] } {
+// This is a guard on paths; mail-pins.ts fingerprints what it names, so a
+// change by a side route isn't run. What a script loads from elsewhere
+// (installed packages, a virtual environment) isn't covered by either
+// (docs/protocol/outside.md).
+export function mailScriptProtection(home: string, userHome: string = os.homedir(), envPath: string | undefined = process.env.PATH): Outside & { shared: string[]; unknown: string[]; folders: string[]; commands?: unknown[] } {
   const trees = new Set<string>();
   const links = new Set<string>();
   const shared = new Set<string>();
+  const folderSet = new Set<string>();
   const unknown: string[] = [];
-  const done = () => ({ trees: [...trees], links: [...links], shared: [...shared], unknown });
+  // `commands`: runner.json's, from the same read (undefined: it couldn't
+  // be read), so the pins judge what was protected.
+  let commands: unknown[] | undefined;
+  const done = () => ({ trees: [...trees], links: [...links], shared: [...shared], unknown, folders: [...folderSet], ...(commands ? { commands } : {}) });
   let json: ReturnType<typeof peekRunnerJson>;
   try {
     json = peekRunnerJson(home);
@@ -277,6 +485,7 @@ export function mailScriptProtection(home: string, userHome: string = os.homedir
     return done();
   }
   const mw = json.mailWatch;
+  commands = [mw?.command, mw?.watchCommand, mw?.markCommand];
   if (!mw || typeof mw !== 'object') return done();
   const dataDirs = [path.resolve(home), resolved(home)];
   const inData = (p: string) => dataDirs.some((d) => exactlyInside(p, d));
@@ -315,70 +524,119 @@ export function mailScriptProtection(home: string, userHome: string = os.homedir
     const command = mw[key];
     if (typeof command !== 'string' || !command.trim()) continue;
     let script = false;
-    const words = shellWords(command);
-    // After a `cd`, a relative path is from some other folder than home.
-    const moved = words.some((w) => w === 'cd' || w === 'pushd');
-    // A word, and what follows an `=` in it (`--config=/x`, `VAR=/x`): a
-    // shell keeps `=` in a file's name, so both are tried.
-    const tries = words.flatMap((w) => (w.includes('=') ? [w, w.slice(w.indexOf('=') + 1)] : [w]));
-    // What the command runs: its first word that isn't a `VAR=value`.
-    const program = words.find((w) => !/^[A-Za-z_]\w*=/.test(w));
-    for (const raw of tries) {
-      const word = tilde(raw.replace(/^\$(?:HOME\b|\{HOME\})/, userHome));
-      if (!word || word.length > 4096 || word.includes('\0')) continue;
-      const named = /[\\/]/.test(word);
-      // A bare name is a file only when it reads as a script: `python3
-      // fetch.py` runs the one in the user's home.
-      if (!named && !CODE_NAME.test(word)) continue;
-      if (moved && !path.isAbsolute(word)) continue;
-      const written = path.resolve(userHome, word);
-      const way = linksOnTheWay(written);
-      const real = resolved(written);
-      const add = (p: string) => {
-        if (!inData(p) && !tooWide(p)) trees.add(p);
-      };
-      // A script's folder as the disk has it, and the folder of the name
-      // it runs by when that's another (the script is a link, or reached
-      // through one): `$(dirname "$0")` and a script's own `__file__` are
-      // the name's folder.
-      const folders = (file: string) => {
-        for (const dir of new Set([path.dirname(file), resolved(path.dirname(written))])) {
-          if (inData(dir)) continue;
-          if (isShared(dir)) shared.add(file);
-          else trees.add(dir);
+    for (const part of mailCommandParts(command, userHome)) {
+      let words = part.words;
+      let program = part.program;
+      // A program named without a folder is the one PATH finds (the runner's
+      // own PATH, which the command runs with): that file, and its name in
+      // each folder before it on PATH, where one made later would run instead.
+      if (program && !/[\\/]/.test(program) && !/^[A-Za-z_]\w*=/.test(program) && !BUILTINS.has(program) && program.length < 256) {
+        // (A PATH the command sets to nothing is its own folder, as a
+        // shell has it: Codex's fifth review.)
+        const own = part.searchPath === undefined ? undefined : part.searchPath.replace(/\$PATH/g, envPath ?? '') || '.';
+        const where = onPath(program, own ?? envPath, part.base);
+        for (const dir of where.before) {
+          const shadow = path.join(dir, program);
+          // Whatever's there now (nothing, a file that can't run, a link to
+        // nothing) could become one; a PATH folder that isn't there yet
+        // could be made, from the first folder on the way that's missing.
+        if (inData(shadow)) continue;
+        if (exists(dir)) {
+          if (swappable(shadow)) trees.add(shadow);
+          const way = linksOnTheWay(shadow);
+          for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
+          // A PATH folder that's a link: the name where it leads too, and
+          // the first folder there that's missing (Gemini's fourth review).
+          if (way.end !== shadow && !inData(way.end) && !tooWide(way.end)) {
+            let gone = way.end;
+            while (path.dirname(gone) !== gone && !exists(path.dirname(gone))) gone = path.dirname(gone);
+            if (exists(path.dirname(way.end))) trees.add(way.end);
+            else if (!tooWide(gone)) trees.add(gone);
+          }
+          continue;
         }
-      };
-      const kind = fileKind(written);
-      if (!kind) {
-        // Not there yet (or a link to nothing): what the command runs once
-        // something makes it, when it's named by its full path and reads
-        // as a script, or is the command's first word (the program
-        // itself). Its folder as for any script, and the first folder on
-        // the way that isn't there, so nothing below Full access makes one
-        // (as a link to elsewhere, say).
-        if (!path.isAbsolute(word) || !(CODE_NAME.test(word) || raw === program)) continue;
-        let there = true;
-        try {
-          fs.statSync(written);
-        } catch {
-          there = false;
-        }
-        if (there) continue;
-        script = true;
-        for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
-        let missing = way.end;
+        let missing = dir;
         while (path.dirname(missing) !== missing && !exists(path.dirname(missing))) missing = path.dirname(missing);
-        add(missing);
-        add(way.end);
-        if (!exists(written)) add(written);
-        if (exists(path.dirname(way.end))) folders(way.end);
-        continue;
+        trees.add(shadow);
+        if (!tooWide(missing)) trees.add(missing);
+        }
+        if (where.found) {
+          words = [where.found, ...words.slice(1)];
+          program = where.found;
+        }
       }
-      for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
-      for (const p of [written, real, way.end]) add(p);
-      if (kind !== 'script') continue;
-      script = true;
-      folders(real);
+      // A word, and what follows an `=` in it (`--config=/x`, `VAR=/x`): a
+      // shell keeps `=` in a file's name, so both are tried.
+      const tries = words.flatMap((w) => (w.includes('=') ? [w, w.slice(w.indexOf('=') + 1)] : [w]));
+      for (const raw of tries) {
+        const word = tilde(raw.replace(/^\$(?:HOME\b|\{HOME\})/, userHome));
+        if (!word || word.length > 4096 || word.includes('\0')) continue;
+        const named = /[\\/]/.test(word);
+        // A bare name is a file only when it reads as a script: `python3
+        // fetch.py` runs the one in the user's home (or where a `cd` went).
+        if (!named && !CODE_NAME.test(word)) continue;
+        // `current/../x.py` through a link: the shell goes up from where
+        // the link leads, not from where it is.
+        let written = path.resolve(part.base, word);
+        const before: string[] = [];
+        if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(word)) {
+          const phys = physicalWay(part.base, word);
+          written = phys.end;
+          before.push(...phys.links);
+        }
+        const way = linksOnTheWay(written);
+        way.links = [...new Set([...before, ...way.links])];
+        const real = resolved(written);
+        const add = (p: string) => {
+          if (!inData(p) && !tooWide(p)) trees.add(p);
+        };
+        // A script's folder as the disk has it, and the folder of the name
+        // it runs by when that's another (the script is a link, or reached
+        // through one): `$(dirname "$0")` and a script's own `__file__` are
+        // the name's folder.
+        const folders = (file: string) => {
+          for (const dir of new Set([path.dirname(file), resolved(path.dirname(written))])) {
+            if (inData(dir)) continue;
+            if (isShared(dir)) shared.add(file);
+            else {
+              trees.add(dir);
+              folderSet.add(dir);
+            }
+          }
+        };
+        const kind = fileKind(written);
+        if (!kind) {
+          // Not there yet (or a link to nothing): what the command runs once
+          // something makes it, when it's named by its full path and reads
+          // as a script, or is the command's first word (the program
+          // itself). Its folder as for any script, and the first folder on
+          // the way that isn't there, so nothing below Full access makes one
+          // (as a link to elsewhere, say).
+          // (Relative too, from where a `cd` went, as a word of its own.)
+        if (!(CODE_NAME.test(word) || raw === program) || !(path.isAbsolute(word) || (part.base !== userHome && !/^-|=/.test(raw)))) continue;
+          let there = true;
+          try {
+            fs.statSync(written);
+          } catch {
+            there = false;
+          }
+          if (there) continue;
+          script = true;
+          for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
+          let missing = way.end;
+          while (path.dirname(missing) !== missing && !exists(path.dirname(missing))) missing = path.dirname(missing);
+          add(missing);
+          add(way.end);
+          if (!exists(written)) add(written);
+          if (exists(path.dirname(way.end))) folders(way.end);
+          continue;
+        }
+        for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
+        for (const p of [written, real, way.end]) add(p);
+        if (kind !== 'script') continue;
+        script = true;
+        folders(real);
+      }
     }
     if (!script) unknown.push(key);
   }
@@ -429,16 +687,69 @@ function linkTargets(home: string, userHome: string): Outside {
   return { trees: [...trees], links: [...links] };
 }
 
+// The email watcher's standing decisions (runner.json `mailWatch.decisions`):
+// what it may do with an email by itself, so a thread below Full access
+// that wrote one there could have a crafted email acted on. Each file
+// alone (never its folder: a memory folder is other work's too), by its
+// name, its real place and each link on the way; one not there yet by its
+// name. The runner also only takes a change to one it can vouch for
+// (mail-pins.ts).
+export function mailDecisionFiles(home: string, userHome: string = os.homedir()): string[] {
+  let json: ReturnType<typeof peekRunnerJson>;
+  try {
+    json = peekRunnerJson(home);
+  } catch {
+    return [];
+  }
+  const files = json.mailWatch && typeof json.mailWatch === 'object' && Array.isArray(json.mailWatch.decisions) ? json.mailWatch.decisions : [];
+  return decisionPaths(files, userHome).filter((p): p is string => p !== undefined);
+}
+
+// Each entry of `mailWatch.decisions` as a path (undefined: not one), the
+// one way the guard, the pins and the watcher read them.
+export function decisionPaths(files: unknown[], userHome: string = os.homedir()): (string | undefined)[] {
+  return files.map((f) => (typeof f === 'string' && f.trim().length > 0 && f.length < 4096 && !f.includes('\0') ? path.resolve(userHome, f === '~' || f.startsWith('~/') ? path.join(userHome, f.slice(1)) : f) : undefined));
+}
+
+function mailDecisionProtection(home: string, userHome: string = os.homedir()): Outside {
+  const trees = new Set<string>();
+  const links = new Set<string>();
+  const dataDirs = [path.resolve(home), resolved(home)];
+  const inData = (p: string) => dataDirs.some((d) => exactlyInside(p, d));
+  const mine = resolved(userHome);
+  const tooWide = (p: string) => path.dirname(p) === p || inside(mine, p) || inside(path.resolve(userHome), p);
+  for (const file of mailDecisionFiles(home, userHome)) {
+    const way = linksOnTheWay(file);
+    for (const l of way.links) if (!inData(l) && swappable(l)) links.add(l);
+    // And the first folder on the way that isn't there, so nothing below
+    // Full access makes one (as a link to elsewhere).
+    let missing = way.end;
+    const there = (p: string) => {
+      try {
+        fs.lstatSync(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    while (path.dirname(missing) !== missing && !there(path.dirname(missing))) missing = path.dirname(missing);
+    for (const p of [file, resolved(file), way.end, missing]) if (!inData(p) && !tooWide(p)) trees.add(p);
+  }
+  for (const l of links) trees.delete(l);
+  return { trees: [...trees], links: [...links] };
+}
+
 // Everything outside the data folder that a thread below Full access may no
-// more write than the folder itself: where its links lead, and what the
-// email watcher runs. Claude's sandbox denies its shells these (adapter.ts),
+// more write than the folder itself: where its links lead, what the
+// email watcher runs, and its standing decisions. Claude's sandbox denies its shells these (adapter.ts),
 // its file tools are refused (denySecrets), and the other CLIs' writes ask
 // (writeRunsAsCode). Never throws: what can't be read protects nothing more.
 export function protectedOutside(home: string, userHome: string = os.homedir()): Outside {
   try {
     const linked = linkTargets(home, userHome);
     const mail = mailScriptProtection(home, userHome);
-    return { trees: [...new Set([...linked.trees, ...mail.trees])], links: [...new Set([...linked.links, ...mail.links])] };
+    const decisions = mailDecisionProtection(home, userHome);
+    return { trees: [...new Set([...linked.trees, ...mail.trees, ...decisions.trees])], links: [...new Set([...linked.links, ...mail.links, ...decisions.links])] };
   } catch {
     return { trees: [], links: [] };
   }
@@ -447,9 +758,8 @@ export function protectedOutside(home: string, userHome: string = os.homedir()):
 // Those as Claude's sandbox takes them, for a shell's denyWrite. On a Mac a
 // link's own path denies swapping the link (the files under the folder it
 // names have other paths). Linux's sandbox binds what a path leads to, so
-// a link's path adds nothing there, and renaming a folder above a denied
-// one isn't stopped either (true of the data folder too): there the file
-// tools' refusal and the asking are what holds.
+// a link's path adds nothing there (renaming a folder above a denied one
+// fails there: the CLI mounts each folder on the way, tried 11 Dec 2026).
 export function outsideDenies(platform: NodeJS.Platform, home: string, userHome: string = os.homedir()): string[] {
   if (platform === 'win32') return [];
   const { trees, links } = protectedOutside(home, userHome);
@@ -471,7 +781,7 @@ export function inProtectedOutside(file: string, home: string, cwd?: string, use
   return links.some((l) => same(written, l) || same(entry, l) || same(entry, path.join(resolved(path.dirname(l)), path.basename(l))));
 }
 
-const OUTSIDE_REASON = "Threadbear runs or reads this file by itself (the email watcher's script, or where a link in its data folder leads), so it can't be changed from a thread without Full access. Ask the user to switch this thread to Full access, or to make the change themselves.";
+const OUTSIDE_REASON = "Threadbear runs or reads this file by itself (the email watcher's script or its standing decisions, or where a link in its data folder leads), so it can't be changed from a thread without Full access. To add a rule, use the propose_rule tool if you have it; otherwise ask the user to switch this thread to Full access, or to make the change themselves.";
 
 // The native CLI reports its final merged settings, including user and
 // policy exclusions that an empty flag-layer array cannot erase.

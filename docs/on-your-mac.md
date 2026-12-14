@@ -591,8 +591,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   changes as soon as it's made, and reads it and gives the token to that login's Claude Code as
   `CLAUDE_CODE_OAUTH_TOKEN`, and to nothing else. Delete the file to go back
   to the login's normal sign-in. For a login on another of your machines
-  (`runner/src/year-token-maker.ts`), only when you ask from the Runners
-  panel on your main Mac: that machine's runner runs `claude setup-token`
+  (`runner/src/year-token-maker.ts`), only when you ask from Settings >
+  Runners on your main Mac: that machine's runner runs `claude setup-token`
   itself, under a small Python helper (`python3`) in a pseudo-terminal, and
   sends back through your Convex backend only the claude.ai page to approve
   it on and whether it worked. The code you paste goes the other way and is
@@ -603,7 +603,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   if you switch on Use this Mac's Claude logins for it (next).
 - **This Mac's Claude logins on another of your runners, if you switch it
   on** (`runner/src/login-share.ts`): Use this Mac's Claude logins on a
-  runner's card in the Runners panel, on your main Mac. Its runner then
+  runner's card in Settings > Runners, on your main Mac. Its runner then
   reads the year-long token and `.claude.json` profile of each Claude login
   here that has a token (not hidden ones, ones with a note like "Convex work
   only", or ones only in pools tied to folders), asks that runner through
@@ -628,7 +628,7 @@ output cannot renew image work. Rejected oversized output imports no images.
   runner checks so again.
 - **This Mac's screen, if you switch it on** (the `runnerScreens`
   experiment, off unless you turn it on; `runner/src/screen.ts`): the Screen
-  switch on a runner in the Runners panel (for another Mac, asked of its
+  switch on a runner in Settings > Runners (for another Mac, asked of its
   runner through your Convex backend, only with your main Mac's key, which
   that runner checks again) saves `screen: { on, port? }` in that Mac's
   `runner.json`, and its runner then, on an Apple silicon Mac only:
@@ -851,8 +851,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   a start-time check every 30 seconds.
   Only a live matching anchor permits the final group kill; separate sessions
   need their descriptor or captured ancestry. The macOS descriptor probe avoids
-  filesystem stats and has a two-second timeout (ten once cleanup has run
-  for 30 seconds). A failed probe still allows registered work to stop
+  filesystem stats and has a two-second timeout, doubling on a timeout up to
+  ten seconds (and ten once cleanup has run for 30 seconds). A failed probe still allows registered work to stop
   but prevents unlocking, until the limit below. Same-user processes that
   hide their descriptors cannot be attributed after losing their ancestry.
   Every descriptor scan must also find the reaper's own close-on-exec control
@@ -1063,6 +1063,13 @@ output cannot renew image work. Rejected oversized output imports no images.
   (the ids it has seen, the list's emails and the day's counts). A thread an
   email woke or was passed to is held to Auto, with sending tools asking you,
   until you next write in it (guide, "What an agent may do after an email").
+  Before running a command and as it reads the decisions, it fingerprints
+  (sha256) the files the commands name (a script's whole folder) and the
+  decisions files, and keeps those fingerprints, the decisions' text and
+  when a held change was first made in `runner/mail-pins.json` in the data
+  folder (`runner/src/mail-pins.ts`; docs/protocol/outside.md, "What the
+  watcher runs, pinned"). It only reads those files, apart from deleting a
+  Python compiled copy (`__pycache__`) there that it can't vouch for.
 - **Agent Archive, if you run it** (`runner/src/agent-archive.ts`, the
   experiment archive, off unless you turn it on): every ten minutes it
   writes `archive-sessions.json` in the data folder, saying which Claude
@@ -1245,7 +1252,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   copies login tokens or the Keychain. A Codex login that reads as out of
   room is asked for its limits every 10 minutes, by starting Codex's own
   `codex app-server` for a moment (`runner/src/limit-recheck.ts`); that
-  costs no tokens. A login with no reading at all (a Codex login
+  costs no tokens. Each login's CLI is asked which models it offers when
+  the runner starts and again every hour, so a model the lab adds shows up
+  in the picker (`runner/src/runner.ts`, `probeModels`; Codex's
+  `model/list`, no thread, no tokens). A login with no reading at all (a Codex login
   that hasn't run a turn here, or a Grok one) is asked once, a minute after
   the runner starts (hourly again if that fails). A Grok login is asked the
   same way (then every 10 minutes while it reads as out), by
@@ -1292,7 +1302,14 @@ output cannot renew image work. Rejected oversized output imports no images.
   when it has changed, reading only assistant steps' token counts, upstream
   provider/model IDs and estimated USD cost from `session_message` (or
   `message` on OpenCode 1), never credentials, tokens or prompt text
-  (`THREADBEAR_TOKEN_TALLY=off` turns it off). While an OpenCode thread has a
+  (`THREADBEAR_TOKEN_TALLY=off` turns it off). The same tally reads Grok's
+  `~/.grok/sessions/*/*/usage.json` (each ended turn's token counts and
+  time) and Antigravity's conversation files, `~/.gemini/antigravity-acp/conversations/*.db`
+  and `~/.gemini/antigravity-cli/conversations/*.db` (each model call's
+  token counts and time from `gen_metadata`), never prompts, answers or
+  sign-ins. It writes nothing there, except that reading an Antigravity
+  conversation with rows still in its write-ahead log can make SQLite's
+  `-shm` file beside it. While an OpenCode thread has a
   background sub-agent running, or when you open a sub-agent's transcript,
   `runner/src/adapters/acp/opencode-subagents.ts` also opens that same
   `opencode.db` read-only to check that child session's status (`session_v2`)
@@ -1409,7 +1426,7 @@ output cannot renew image work. Rejected oversized output imports no images.
 | Your other Macs, over ssh | yours | Only when you run `tb runner add <name> --ssh <host>` or `tb runner check --ssh <host>` on your first Mac: it reads that Mac's Threadbear `runner.json`, writes its id and the deployment's address there if it hasn't them, writes its new key into that Mac's `secrets/convex-key`, and looks whether that Mac has a deploy key, Convex panel keys or a Convex login (names only, never a key), through your own ssh setup with agent and port forwarding off (`runner/src/runner-keys.ts`). `tb runner audit` asks this Mac's runner for its threads' last seqs and your deployment for what the main key made. `tb runner rotate-owner` sets env vars on your deployment with your deploy key, and, if you give it a Convex team access token for that run (`CONVEX_TEAM_TOKEN`, never kept), asks api.convex.dev for the deployment's deploy keys (their names and dates) before it rotates. |
 | Your update build hosts, over ssh | yours | Only from the installed GPUI app, when `runner.json` has `updateBuildHosts` and main's `desktop/` has changed: a copy of your main's files to build it from, rsynced to `~/.cache/threadbear-check/gpui` on the first one that's a Mac and answers, and the two built binaries copied back (`desktop/scripts/stage-update.sh`) |
 | threadbear.mikecann.app | Mike (the What's new page) | Only in a fork, while one of Mike's releases is waiting: at each release check (every 6 hours) the runner reads `/changelog.json` (about 20 KB, 15-second timeout, nothing sent with it), and the GPUI app then downloads the pictures of the cards its Updates panel shows (at most 4 MB each, public addresses only), once each while it runs. Nothing from it is run or merged. |
-| GitHub | Mike's repo | Release tags fetched every 6 hours (15 minutes after a failed look); the fork at setup; from `tb land`, through your `gh`, a marked workflow's recent runs on main; after a thread pushes, runs `gh workflow run` or `gh run rerun`, or passes `waitForRuns` to `end_turn`, through your `gh`, the workflow runs it set off while any are queued or running (`runner/src/ci-runs.ts`); when you open a PR link or view Highlights' Pull requests in the desktop app, through your `gh`, that PR, its diff, its checks, its repo's merge settings, and the status/state of PRs a thread links to; every minute while any PR's auto-fix wand is on, which it is from the start for a PR a thread opens unless Settings > Code review > Pull requests is off (`"prAutoFix": false`) (`runner/src/pr-watch.ts`, state in `pr-watch.json`, optional rules in `~/.threadbear/pr-auto-fix.md`), a GraphQL look at watched PRs, 40 to a call; a check-up comment on Mike's check-ups Discussion, through your `gh`, only after you say Send on its card (`runner/src/checkup.ts`); and only when you press its button, a merge, close, reopen, review or the comment you typed (`runner/src/github-pr.ts`). A runner that publishes releases (`releases.publish`) also pushes a settled main and each release tag to your origin, reads that commit's Actions runs from api.github.com (no token), and starts each new release's Mac build through your `gh` (`runner/src/upstream.ts`) |
+| GitHub | Mike's repo | Release tags fetched every 6 hours (15 minutes after a failed look); the fork at setup; from `tb land`, through your `gh`, a marked workflow's recent runs on main; after a thread pushes, runs `gh workflow run` or `gh run rerun`, or passes `waitForRuns` to `end_turn`, through your `gh`, the workflow runs it set off while any are queued or running (`runner/src/ci-runs.ts`); when you open a PR link or view Highlights' Pull requests in the desktop app, through your `gh`, that PR, its diff, its checks, its repo's merge settings, and the status/state of PRs a thread links to; while any PR's auto-fix wand is on, which it is from the start for a PR a thread opens in a repo of the login `gh` is signed in as (or one `prAutoFixAlso` names and `prAutoFixNever` doesn't) unless Settings > Code review > Pull requests is off (`"prAutoFix": false`) (`runner/src/pr-watch.ts`, state in `pr-watch.json`, optional rules in `~/.threadbear/pr-auto-fix.md`), a GraphQL look at the watched PRs that are due one, 40 to a call: each a minute apart in its first quiet hour, then every 5 minutes for a day, 15 for a week and hourly after, and a PR watched by itself is dropped after 30 quiet days; a check-up comment on Mike's check-ups Discussion, through your `gh`, only after you say Send on its card (`runner/src/checkup.ts`); and only when you press its button, a merge, close, reopen, review or the comment you typed (`runner/src/github-pr.ts`). A runner that publishes releases (`releases.publish`) also pushes a settled main and each release tag to your origin, reads that commit's Actions runs from api.github.com (no token), and starts each new release's Mac build through your `gh` (`runner/src/upstream.ts`) |
 | github.com/mikecann/threadbear releases | Mike | Only with the `runnerScreens` experiment on and a Mac's Screen switched on (`runner/src/screen.ts`): that Mac downloads the pinned Voxl tarball (`voxl/<version>` release, which GitHub redirects to its own file storage) once per Voxl version, and checks its SHA-256 before using it |
 | index.crates.io | crates.io (Rust's package registry) | With the daily CEF check above, the installed Mac runner reads `/3/c/cef`, the list of published releases of cef-rs (CEF's Rust bindings), so the warning can say whether a newer CEF can be moved to yet. It sends nothing else and keeps only the newest version in `<home>/runner/web-runtime-check.json`. |
 | cef-builds.spotifycdn.com | Spotify (CEF's official builds) | The installed Mac runner, only while a web runtime is installed, reads `/index.json` once a day, a minute after starting if due, to warn when this release's CEF pin is over 14 days behind stable (or checks fail for 3 days). Dev runners/tests do not poll; `THREADBEAR_CLI_UPDATES=off` disables it too. It sends no user content and stores the check in `<home>/runner/web-runtime-check.json`. From the GPUI app, only when you press Install web runtime: one download of the pinned build (141 MB), which nothing is sent with. Threadbear will publish its own signed copy later. Chromium itself then goes online only for the pages the GPUI app's web panels show; its own background requests are off (`--disable-background-networking`), and an agent's html and diagrams reach nothing (`desktop/web/src/mac/sealed.rs`). |
@@ -1596,12 +1613,13 @@ retries at the next hourly release check. This file contains tag names only.
 Threadbear stores your added local plugin folders and trust
 digests in `<home>/agent-plugins.json`, keeps per-plugin writable `PLUGIN_DATA`
 folders under `<home>/agent-plugins-data/<id>/`, keeps a read-only copy of each
-trusted plugin folder (what its MCP servers start from) under
-`<home>/agent-plugins-snapshots/<digest>/`, removed when it's trusted again or
-removed, and records the exact skill
-symlinks it creates in `<home>/agent-plugins-links.json`. Enabled plugins link
-their `skills/<name>` folders into existing `~/.claude/skills`, `~/.codex/skills`
-and `~/.config/opencode/skills` folders (never overwriting user-owned skills)
+trusted plugin folder (what its MCP servers start from and its skills are
+linked to) under `<home>/agent-plugins-snapshots/<digest>/`, removed when it's
+trusted again or removed, and records the exact skill
+symlinks it creates in `<home>/agent-plugins-links.json`. Enabled, trusted plugins link
+the snapshot's `skills/<name>` folders into existing `~/.claude/skills`, `~/.codex/skills`
+and `~/.config/opencode/skills` folders (never overwriting user-owned skills),
+re-checked as each session starts
 and pass trusted `mcp.json` servers into new threads. Turning a plugin off or
 removing it removes its Threadbear-managed skill symlinks and stops injecting
 its MCP servers.

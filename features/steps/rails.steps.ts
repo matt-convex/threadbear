@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4', Recipes: '⌘5' };
+const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4', Recipes: '⌘5', 'Live pages': '⌘6' };
 
 When('I click {string} in the activity bar', async function (this: ThreadbearWorld, title: string) {
   // Scheduled, Projects and Librarian are only there once the runner has
@@ -36,6 +36,11 @@ Then("the activity bar's {string} button shows how many threads are in the Inbox
 
 Then('the activity bar has a {string} button', async function (this: ThreadbearWorld, title: string) {
   await this.until(`a ${title} button in the activity bar`, (d) => d.rails?.activity.some((b) => b.title === title));
+});
+
+// Its tooltip starts with its name, then its key, then what needs doing.
+When('I click the Settings gear', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: 'Settings' });
 });
 
 // The accent dot is something only Mike can do; the grey one something

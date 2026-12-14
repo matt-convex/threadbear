@@ -510,6 +510,8 @@ pub(crate) enum MenuAction {
     RunSchedule(String),
     PauseSchedule(String, bool),
     DeleteSchedule(String),
+    /// A page's row menu on the Live pages list (live_pages_list.rs).
+    LivePage(crate::live_pages_list::PageAction),
 }
 
 /// The sidebar's own state; the app holds one of these (`Threadbear::sidebar`).
@@ -1557,6 +1559,7 @@ impl Threadbear {
                 return self.set_schedule_paused(id, paused, cx)
             }
             MenuAction::DeleteSchedule(id) => return self.delete_schedule(id, window, cx),
+            MenuAction::LivePage(action) => return self.run_live_page_action(action, window, cx),
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
             MenuAction::ProjectTask(action) => {
                 return self.run_project_task_menu(action, window, cx)
@@ -1661,6 +1664,7 @@ impl Threadbear {
             | MenuAction::RunSchedule(_)
             | MenuAction::PauseSchedule(..)
             | MenuAction::DeleteSchedule(_)
+            | MenuAction::LivePage(_)
             | MenuAction::Project(_)
             | MenuAction::ProjectTask(_) => {}
         }
@@ -5646,7 +5650,7 @@ pub(crate) fn automation(
             // lands on it (settings_window::scroll_into_view). Partly counts
             // as shown above, with its middle maybe past the pane's edge.
             // The same elsewhere, for one wholly out of sight: the PR tab's
-            // Close without merging and the Runners panel's Paste code sit
+            // Close without merging and Settings > Runners' Paste code sit
             // below their pane's bottom on GitHub's 1024 by 768 Macs. Each
             // scroll whose column it's in is tried till it shows.
             let pick_target = |elements: &[gpui_kit::base::test_support::ElementSnapshot]| {

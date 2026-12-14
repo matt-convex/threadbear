@@ -2,14 +2,14 @@
 // release asset digests, never from npm metadata. New versions require a
 // reviewed repository update. Sources: https://github.com/openai/codex/releases
 export const CODEX_PINS: Record<string, Record<string, string>> = {
-  "0.177.1": {
-    "launcher": "f8edf70b317bb65aa4bc731dadc26d468eb29898df9f0b6403e04a44fb527172",
-    "darwin-arm64": "7005e10cf41dde67993db63053be3c791be5ae1eb4bc09b5bf13b7d6bb49705b",
-    "darwin-x64": "a182eebdbd4b3c316bea806d627e9b825e612221661d1aa1350cbf00ce799a8d",
-    "linux-arm64": "b2bbde9e66367ec499d9b59dbeac1757f5634ac2f1c68f40c52a9dcb1a832756",
-    "linux-x64": "26b4b7fdce1219ec28debee321fa1472d18272c08a2ca1c8d041f81dd9c23eb1",
-    "win32-arm64": "934a4b59876ab582b9ca4a42de4cfc2a9bc070892a79276f031d558a21424963",
-    "win32-x64": "a458271cc1e2e94968b46fdbe0ee50748656c9d05ea0bed5b4493c94c2f2dd7f"
+  "0.177.3": {
+    "launcher": "3bcbeb5c8384cd6bce9f1c1e77bab745622eea9aa089940e05cb371f3092618c",
+    "darwin-arm64": "36c1be20358cb69de2152265ebede052e9fc5cc0160f26a739d429e87cebe357",
+    "darwin-x64": "6b2129bbbca3acd3cc297a2d882c6a011cc4b10666331afa5bff750108d5c8ef",
+    "linux-arm64": "b0e25a0111b6302ede307ce9736daa7623c88cfe174dab345d0a94f6840a91dd",
+    "linux-x64": "1f073be2c74e5e2377e7e0590ba428b1638f38e22939bc1796f8d9040187c008",
+    "win32-arm64": "ba9d34945cb789b52f072f93cdfb8bdd0a6e7c505be16ac262eab658e59dd407",
+    "win32-x64": "f519573db75b9a5174d8e28339e7a5d523c663ab5d66b1fdaee822092324dcc3"
   },
   "0.172.0": {
     "launcher": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",

@@ -85,7 +85,10 @@ type ResetHint = {
 }
 
 // "ultra" is Codex's multi-agent level. Claude never offers it.
-type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+// "persistent" is Codex's Persistent mode (GPT-6.3-Astra): a turn that keeps
+// working for hours, sent to Codex as turn/start's `effort`. Only a model
+// whose `effortLevels` list it takes it; apps that don't know it ignore it.
+type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
 
 type ModelChoice = {
   id: string            // what to send as `model` ("opus", "claude-fable-5-1[1m]", "gpt-6-luna")
@@ -237,8 +240,11 @@ type ThreadSummary = {
                         // there's no commit to look for. The Updates panel
                         // lists these threads with whether the running,
                         // ready or building app has the commit.
-  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
-                        // started it when Mike didn't (Who started a thread)
+  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why?, passedBack? } // who
+                        // started it when Mike didn't (Who started a thread);
+                        // passedBack: true when another runner passes its
+                        // replies back to that thread (runners.md, New
+                        // threads there), dropped when it moves
   outside?: { source: string, since: string } // outside content (an email)
                         // started its agent's work without Mike since he last
                         // wrote: until he does, it runs on no more than Auto
@@ -718,7 +724,7 @@ type RunnerInfo = {
   online: boolean       // heard from in the last 3 minutes
   lastSeenAt?: string
   self: boolean         // the runner answering
-  // What its last heartbeat said, for the app's Runners panel. Absent from
+  // What its last heartbeat said, for the app's Settings > Runners. Absent from
   // an older runner.
   version?: string      // RUNNER_VERSION
   release?: string      // the release it runs (release.ts), when it runs one
@@ -815,6 +821,13 @@ type Settings = {
                         // (runner/src/runner/pr-watch.ts); runner.json
                         // prAutoFix, on unless false. Absent from an older
                         // runner: clients show no switch
+  prAutoFixAlso?: string[]   // where that happens by itself, beyond the gh
+  prAutoFixNever?: string[]  // login's own repos: each entry an owner
+                        // ("acme"), a repo ("acme/api") or "*" for every
+                        // repo. Never wins over Also and over your own.
+                        // runner.json prAutoFixAlso and prAutoFixNever,
+                        // empty unless set. Absent from an older runner:
+                        // clients show no boxes
   outsideHold?: boolean // outside content (an email) reaching a thread with
                         // nobody watching holds it back (docs/protocol/
                         // outside.md); runner.json outsideHold, on unless

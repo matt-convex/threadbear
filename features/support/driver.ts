@@ -181,7 +181,7 @@ export type Dump = {
     slidOff: string | null;
     cardArrived: number | null;
     confetti?: { anchor: string; popped: boolean } | null;
-    /** The answer whose button last filled, as "ask:option" from 0. */
+    /** The answer whose tick last animated, as "ask:option" from 0. */
     answerFilled?: string | null;
     /** How many pictures have dropped into the box. */
     picturesDropped?: number | null;
@@ -198,7 +198,7 @@ export type Dump = {
   header?: { title?: string; renaming?: boolean; backTip?: string; forwardTip?: string; shared?: boolean };
   /** The activity bar and the right rail, as drawn. */
   rails?: { activity: RailButton[]; right: RailButton[]; names?: boolean };
-  /** What the activity bar's Runners, Updates and Connectors panels say, a line each. */
+  /** What Settings › Runners, the Updates panel and Settings › Connectors say, a line each. `shown` for the two in Settings: the window is on that section. */
   runners?: PanelLines;
   updates?: PanelLines;
   connectors?: PanelLines;

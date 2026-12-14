@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { pagesInEvent, PIN_TOOL, readShareImage } from './share-images.ts';
+import { readShareImage } from './share-images.ts';
 import { CallerGate } from './rpc-gate.ts';
 import { MARK_NAMES, ownThreadMarks, threadOfSocket } from './peer.ts';
 import { threadKey as makeThreadKey } from './rpc-auth.ts';
@@ -56,7 +56,7 @@ import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
 import { ProjectTaskStore, drainTaskMethods, taskMethods, type TasksSource } from './project-tasks-store.ts';
-import { LivePagesStore, livePageMethods, type HostedPage } from './live-pages-store.ts';
+import { LivePagesStore, livePageMethods, wireLivePages, type HostedPage } from './live-pages-store.ts';
 import { Coordinators, coordinatorMethods } from './coordinators.ts';
 import { Librarian, librarianMethods } from './librarian.ts';
 import { ConnectorsMonitor, connectorsMethods } from './connectors.ts';
@@ -98,6 +98,7 @@ import { realClock } from './clock.ts';
 import { acquireLock } from './lock.ts';
 import { guardRunnerPaths, isDirectory, isRunnerSecret, removeTempFiles, removeTempFilesAsync } from './fsutil.ts';
 import { mailScriptProtection, protectedRunnerPaths } from './secrets-guard.ts';
+import { MailPins, setMailPins } from './mail-pins.ts';
 import { useGitSnapshotHome } from './safe-git.ts';
 import { Models } from './models/index.ts';
 import { SettingsService, modelMethods, settingsMethods } from './settings.ts';
@@ -133,7 +134,7 @@ import type { RemoteThreads } from './thread-index.ts';
 import { elsewhereInInbox } from './inbox-empty.ts';
 import { FarReports, ROWS as FAR_ROWS, TICK_MS as FAR_TICK_MS, type FarRow } from './far-reports.ts';
 import { ceilingMode, higherMode, lowerMode } from './runner/ceiling.ts';
-import { EFFORT_LEVELS, ErrorCode, RpcError, isPermissionMode, type EffortLevel, type PermissionMode , type PersistedEvent } from './protocol.ts';
+import { EFFORT_LEVELS, ErrorCode, RpcError, isPermissionMode, type EffortLevel, type PermissionMode } from './protocol.ts';
 import { ArtifactWatches } from './artifact-watch.ts';
 
 // Tells launch.mjs this runner calls its listening() hook (release.ts), so
@@ -308,7 +309,7 @@ async function main(): Promise<void> {
 
   if (!fs.existsSync(cfg.claudePath)) log.warn('claude CLI not found', { path: cfg.claudePath });
   // A sync or gateway URL that would send keys in the clear (secure-url.ts):
-  // left unused, and said here as well as in tb status and the Connectors panel.
+  // left unused, and said here as well as in tb status and Settings > Connectors.
   if (cfg.sync.urlRefused) log.warn('sync URL refused, so sync is off', { reason: cfg.sync.urlRefused });
   if (cfg.connectorsRefused) log.warn('Connectors gateway URL refused, so it is off', { reason: cfg.connectorsRefused });
 
@@ -481,7 +482,9 @@ async function main(): Promise<void> {
     return s.state === 'ok' ? s.services : undefined;
   };
   // Agent Archive's own MCP server and trusted Agent Plugins (agent-plugins.ts),
-  // read at each session's start. Coordinators stay on Agent Archive only.
+  // read at each session's start. Coordinators stay on Agent Archive only, but
+  // get the same check, so a plugin changed since it was trusted has its
+  // skills unlinked before any harness starts (Daybreak 249).
   const agentPlugins = new AgentPluginsStore({
     dataDir: cfg.home,
     log,
@@ -494,7 +497,9 @@ async function main(): Promise<void> {
     const out: Record<string, RunnerMcpServer> = {};
     const archive = experimentOn(cfg.home, ARCHIVE_EXPERIMENT) ? archiveMcpServer() : undefined;
     if (archive) out[ARCHIVE_MCP_NAME] = { kind: 'stdio', ...archive };
-    if (!opts?.coordinator) {
+    if (opts?.coordinator) {
+      agentPlugins.checkSkills();
+    } else {
       for (const [name, server] of Object.entries(agentPlugins.mcpServers())) {
         if (!(name in out)) out[name] = server;
       }
@@ -857,7 +862,7 @@ async function main(): Promise<void> {
     return p;
   };
   // When this process started: the heartbeat sends it, and runners.list
-  // gives it for this runner too (the app's Runners panel says "up 3h").
+  // gives it for this runner too (the app's Settings > Runners says "up 3h").
   const startedAt = new Date().toISOString();
   // The kind of Mac this is, for its icon in lists (machine.ts).
   const runnerIcon = cfg.sync.icon ?? (await machineIcon(paths.run(cfg.home)));
@@ -910,6 +915,7 @@ async function main(): Promise<void> {
   // The list as it starts, so the first change to it re-sends the threads it moves.
   runner.recheckWaitStates();
   runner.scheduleChecks = () => scheduler.localChecks();
+  runner.pluginFolders = () => agentPlugins.sourceDirs();
   const ensureVaultImported = () =>
     memoryVault.importLegacyOnce({
       home: os.homedir(),
@@ -960,7 +966,7 @@ async function main(): Promise<void> {
   const macScreen = process.platform === 'darwin' && macScreenSetting !== 'off' && (macScreenSetting === 'on' || readRelease())
     ? new MacScreen({ host: runner, clock: realClock, log, machine: cfg.sync.name ?? defaultRunnerName(), stateFile: path.join(cfg.home, 'mac-screen.json') })
     : undefined;
-  // The Connectors gateway's /health, for the app's Connectors panel
+  // The Connectors gateway's /health, for the app's Settings > Connectors
   // (docs/protocol/panels.md, "Connectors"). Off when there's no gateway.
   const connectors = new ConnectorsMonitor({
     url: cfg.connectorsUrl,
@@ -1275,7 +1281,7 @@ async function main(): Promise<void> {
       movePreview: async (p) => {
         return runner.previewMove({ ...p, self: syncRunnerId });
       },
-      // The Mac's Runners panel's Year-long token… (year-token-maker.ts); a
+      // The Mac's Settings > Runners' Year-long token… (year-token-maker.ts); a
       // box's login is its cloud token, so not there.
       ...(box ? {} : { yearToken: (accountId: string, p: { code?: string; check?: boolean; cancel?: boolean }) => runner.yearToken(accountId, p) }),
       // The main Mac's Use a reset for a login here that it has no twin of.
@@ -1381,22 +1387,7 @@ async function main(): Promise<void> {
   };
   // Pages an agent shows (a reply's ![title](page.html), a pinned .html)
   // go on the Live pages list with their thread, opened or not.
-  runner.onNotification((n) => {
-    if (!livePagesOn()) return;
-    if (n.method === 'thread.event') {
-      const e = n.params.event as PersistedEvent;
-      // Most events can't show one: a reply naming no .htm file, any tool but pin.
-      if (!(e.type === 'assistant.text' && /\.html?/i.test(e.text)) && !(e.type === 'tool.call' && e.name === PIN_TOOL)) return;
-      let cwd: string | undefined;
-      try {
-        cwd = runner.peek(n.params.threadId).cwd;
-      } catch {
-        cwd = undefined;
-      }
-      const pages = pagesInEvent(e, cwd);
-      if (pages.length) livePages.shown(n.params.threadId, pages);
-    } else if (n.method === 'artifacts.visibilityChanged') livePages.visibilityChanged(n.params.slug, n.params.visibility);
-  });
+  wireLivePages(runner, livePages, livePagesOn);
   // Counts only, and off unless runner.json asks (src/secret-check.ts).
   const secretCheck = new SecretCheck({ home: cfg.home, enabled: cfg.secretCheck === true, log });
   if (secretCheck.on) {
@@ -1584,7 +1575,11 @@ async function main(): Promise<void> {
       log.warn('mailWatch migration failed', { error: String((e as Error)?.message ?? e) });
     }
   }
+  // What the watcher runs and acts on, as last vouched for (mail-pins.ts).
+  const pins = new MailPins({ home: cfg.home, restricted: runner.restrictedExposure, log });
+  setMailPins(pins);
   const mailWatch = new MailWatch({
+    pins,
     home: cfg.home,
     clock: realClock,
     log,
@@ -1802,6 +1797,7 @@ async function main(): Promise<void> {
       ensureImported: ensureVaultImported,
       dreamStatus: () => librarian.dreamStatus(),
       dreamNow: () => librarian.dreamSweep({ force: true }),
+      onDreamError: (e) => log.warn('librarian dreamer pass failed', { error: String(e) }),
       publish: () => {
         runner.publish({ method: 'memoryVault.updated', params: {} });
         // An approved RULES.md goes to CLAUDE.md now, not at the next minute.
@@ -2001,7 +1997,7 @@ async function main(): Promise<void> {
     if (tools) return tools.list();
     return dressRemote(sync.remoteThreads());
   };
-  // Every runner's machine figures, for the Mac app's Runners panel.
+  // Every runner's machine figures, for the Mac app's Settings > Runners.
   methods['runners.stats'] = async () => ({ stats: await sync.runnerStats() });
   // Mike's runner order (docs/protocol/runners.md, "Other runners' threads"): every
   // runner's id, this one's too. The answer comes back as remoteThreads.updated.
@@ -2097,7 +2093,7 @@ async function main(): Promise<void> {
     log,
   }));
   // Use this Mac's Claude logins on another runner (login-share.ts): the
-  // Runners panel's switches, the main Mac's key only.
+  // switches in Settings > Runners, the main Mac's key only.
   const loginSharer = new LoginSharer({
     file: path.join(cfg.home, 'login-share.json'),
     accounts: () => runner.safeAccounts(),
@@ -2261,7 +2257,8 @@ async function main(): Promise<void> {
       return { id: r.thread.id };
     },
     createThere: async (runnerId, p) => {
-      const r = (await relay.create(runnerId, { ...p })) as { thread: { id: string } };
+      const { startedBy, ...rest } = p;
+      const r = (await relay.create(runnerId, { ...rest, startedBy: { threadId: startedBy.threadId } }, undefined, startedBy.passedBack ? { passedBack: true } : {})) as { thread: { id: string } };
       return { id: r.thread.id };
     },
     // Held back as it asked (outsideOf), or since: either holds its replies back.
